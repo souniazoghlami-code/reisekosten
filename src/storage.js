@@ -15,7 +15,7 @@ export const storage = {
 
     if (error) {
       console.error('storage.get error', error);
-      return null;
+      throw error;
     }
 
     return data ? { key, value: data.value } : null;
@@ -28,7 +28,7 @@ export const storage = {
 
     if (error) {
       console.error('storage.set error', error);
-      return null;
+      throw error;
     }
 
     return { key, value };
