@@ -1,0 +1,17 @@
+# LADE.ZEIT Reisekosten V2
+
+## Datenbestand am 9. Dezember 2026
+
+Der verifizierte Export umfasst fünf bestehende Abrechnungen, einen weiteren Belegeintrag aus der Datenbank und 28 Originaldateien aus dem Belegspeicher. Die Sicherung enthält Prüfsummen für Abrechnungsdaten und Dateiinhalte und liegt außerhalb dieses öffentlichen Repositorys.
+
+Sieben Dateien sind anhand der Ausgaben-IDs zugeordnet. Von 21 weiteren Dateien ist eine bytegleich mit einem bereits zugeordneten Beleg. Für die verbleibenden 20 liefert die Texterkennung keine eindeutige Verbindung zu einer gespeicherten Abrechnung. Die Originale bleiben für die manuelle Zuordnung erhalten.
+
+## Bereitstellung im bestehenden Projekt
+
+1. Migrationen zuerst mit synthetischen Konten in einer getrennten Testumgebung prüfen. Supabase-E-Mail-Bestätigung aktivieren und die Funktion `public.reisekosten_before_signup` als „Before User Created“-Hook registrieren. Offizielle Firmenabsender und Weiterleitungs-URLs in Supabase Auth hinterlegen.
+2. Offizielle Mitarbeiterliste mit Firmenadressen übernehmen. Die beiden Administratorprofile werden durch die Migration angelegt. Ihre persönlichen Zugangsdaten wählen Sonia und Marvin bei der Kontoaktivierung selbst. Mitarbeiterkonten können erst Zugriff erhalten, wenn ihre Firmenadresse in der Mitarbeiterliste freigeschaltet und bestätigt ist.
+3. Für Auth-E-Mails den bestätigten Firmenversand einrichten. Für den Worker den bestätigten Resend-Absender und API-Schlüssel sowie ein zufälliges Scheduler-Geheimnis als Edge-Function-Secrets hinterlegen. Den Worker mit einem regelmäßigen POST aus Supabase Cron und dem Geheimnis aus Vault aufrufen. In der Testumgebung Login, Passwortzurücksetzung, Versand an beide Empfänger und Wiederholungen prüfen. Der Worker verarbeitet ausschließlich die beim Speichern erzeugten Nachrichten. Versandversuche, die nach acht Versuchen weiterhin fehlschlagen, bleiben in der Warteschlange erkennbar.
+4. Eine aktuelle Fortschreibung der Sicherung und ihren Prüfsummenabgleich kurz vor der Umschaltung erstellen. Das Bestandsarchiv mit der Mitarbeiterliste vergleichen und unklare Firmenadressen vor Freigabe prüfen. Vorschau im bestehenden Vercel-Projekt mit einem getrennten Supabase-Testprojekt konfigurieren und die unterstützten Geräteprofile prüfen.
+5. Schreibvorgänge über die alte App anhalten, `supabase/reisekosten-cutover.sql` ausführen und die V2 bereitstellen. Das Skript importiert den aktuellen zentralen Bestand und entzieht der anonymen Rolle den Zugriff auf Altdaten und Altbelege. Der alte persönliche Zugang per Name beziehungsweise öffentlich eingebundener PIN entfällt. Vercel-Umgebungsvariable `VITE_ADMIN_PIN` aus dem neuen Deployment entfernen. Danach Besitzgrenzen, Abrechnungen, Belege und Monatsabschluss gegen die Produktionsumgebung prüfen.
+
+Die V2 markiert Abrechnungen nach manueller Übergabe. Sie versendet keine Unterlagen an den Steuerberater.

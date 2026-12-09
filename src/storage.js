@@ -1,113 +1,78 @@
 import { createClient } from '@supabase/supabase-js';
 
-const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
-const supabaseKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
-
-export const supabase = createClient(supabaseUrl, supabaseKey);
+export const supabase = createClient(
+  import.meta.env.VITE_SUPABASE_URL,
+  import.meta.env.VITE_SUPABASE_ANON_KEY,
+);
 
 export const storage = {
-  async get(key) {
-    const { data, error } = await supabase
-      .from('kv_store')
-      .select('value')
-      .eq('key', key)
-      .maybeSingle();
-
-    if (error) {
-      console.error('storage.get error', error);
-      throw error;
+  async list() {
+    const trips = [];
+    for (let offset = 0; ; offset += 500) {
+      const { data, error } = await supabase.from('reisekosten_trips')
+        .select('data,revision').order('id').range(offset, offset + 499);
+      if (error) throw error;
+      trips.push(...data.map(row => ({ ...row.data, revision: row.revision })));
+      if (data.length < 500) return trips;
     }
-
-    return data ? { key, value: data.value } : null;
   },
 
-  async set(key, value) {
-    const { error } = await supabase
-      .from('kv_store')
-      .upsert({ key, value }, { onConflict: 'key' });
-
-    if (error) {
-      console.error('storage.set error', error);
-      throw error;
+  async save(previous, next) {
+    const before = new Map(previous.map(trip => [trip.id, trip]));
+    const changes = [];
+    for (const trip of next) {
+      const old = before.get(trip.id);
+      before.delete(trip.id);
+      if (old === trip) continue;
+      const { revision, ...data } = trip;
+      changes.push({ id: trip.id, revision: old?.revision ?? null, data });
     }
-
-    return { key, value };
+    for (const trip of before.values()) {
+      changes.push({ id: trip.id, revision: trip.revision, data: null });
+    }
+    if (!changes.length) return next;
+    const { error } = await supabase.rpc('reisekosten_save', { changes });
+    if (error) throw error;
+    const revisions = new Map(changes.map(change => [change.id, (change.revision ?? 0) + 1]));
+    return next.map(trip => revisions.has(trip.id) ? { ...trip, revision: revisions.get(trip.id) } : trip);
   },
 
-  async delete(key) {
-    const { error } = await supabase
-      .from('kv_store')
-      .delete()
-      .eq('key', key);
+  async profiles() {
+    const { data, error } = await supabase.from('reisekosten_profiles')
+      .select('email,name,administrator,active').order('name');
+    if (error) throw error;
+    return data;
+  },
 
-    if (error) {
-      console.error('storage.delete error', error);
-      return null;
-    }
-
-    return { key, deleted: true };
+  async addEmployee(email, name) {
+    const { error } = await supabase.rpc('reisekosten_add_employee', { employee_email: email, employee_name: name });
+    if (error) throw error;
   },
 };
+
 export const receiptStorage = {
-  async upload(expenseId, dataUrl) {
-    try {
-      const response = await fetch(dataUrl);
-      const blob = await response.blob();
-
-      const filePath = `${expenseId}.jpg`;
-
-      const { error } = await supabase.storage
-        .from('receipts')
-        .upload(filePath, blob, {
-          contentType: 'image/jpeg',
-          upsert: true,
-        });
-
-      if (error) {
-        console.error('Beleg-Upload fehlgeschlagen', error);
-        return null;
-      }
-
-      return filePath;
-    } catch (error) {
-      console.error('Beleg-Upload fehlgeschlagen', error);
-      return null;
-    }
+  async upload(expenseId, blob) {
+    const { data, error: authError } = await supabase.auth.getUser();
+    if (authError) throw authError;
+    const extension = blob.type === 'application/pdf' ? 'pdf' : 'jpg';
+    const filePath = data.user.id + '/' + expenseId + '.' + extension;
+    const { error } = await supabase.storage.from('reisekosten-belege').upload(filePath, blob, {
+      contentType: blob.type,
+      upsert: false,
+    });
+    if (error) throw error;
+    return filePath;
   },
 
-  async download(expenseId) {
-    try {
-      const { data, error } = await supabase.storage
-        .from('receipts')
-        .download(`${expenseId}.jpg`);
-
-      if (error || !data) {
-        console.error('Beleg laden fehlgeschlagen', error);
-        return null;
-      }
-
-      return URL.createObjectURL(data);
-    } catch (error) {
-      console.error('Beleg laden fehlgeschlagen', error);
-      return null;
-    }
+  async downloadBlob(reference) {
+    const path = /\.(jpg|pdf)$/i.test(reference) ? reference : reference + '.jpg';
+    const bucket = path.includes('/') ? 'reisekosten-belege' : 'receipts';
+    const { data, error } = await supabase.storage.from(bucket).download(path);
+    if (error) throw error;
+    return data;
   },
 
-  async delete(expenseId) {
-    try {
-      const { error } = await supabase.storage
-        .from('receipts')
-        .remove([`${expenseId}.jpg`]);
-
-      if (error) {
-        console.error('Beleg löschen fehlgeschlagen', error);
-        return false;
-      }
-
-      return true;
-    } catch (error) {
-      console.error('Beleg löschen fehlgeschlagen', error);
-      return false;
-    }
+  async download(reference) {
+    return URL.createObjectURL(await this.downloadBlob(reference));
   },
 };

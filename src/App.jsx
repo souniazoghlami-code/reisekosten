@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { Plane, Plus, Check, X, Download, FileText, ChevronLeft, Trash2, LogOut, Clock, Euro, Calendar, User, ChevronRight, AlertCircle, Camera, Image as ImageIcon, Pencil } from 'lucide-react';
-import { storage, receiptStorage } from './storage.js';
+import { storage, receiptStorage, supabase } from './storage.js';
+import { downloadReport, makeArchive, makeReport, makeSpreadsheet } from './monthlyExport.js';
 
 // ---------- BMF Verpflegungsmehraufwand (Inland, gültig 2026) ----------
 const RATE_FULL_DAY = 28;
@@ -114,9 +115,6 @@ function compressImage(file, maxWidth = 1000, quality = 0.65) {
   });
 }
 
-const ADMIN_NAME = 'Admin';
-const ADMIN_PIN = import.meta.env.VITE_ADMIN_PIN;
-
 const EXPENSE_CATEGORIES = [
   'Bahn/ÖPNV', 'PKW (Kilometergeld)', 'Tanken/Kraftstoff', 'Taxi/Mietwagen', 'Übernachtung', 'Parken', 'Bewirtung (Geschäftsessen)', 'Sonstiges'
 ];
@@ -129,13 +127,6 @@ const PAID_BY_OPTIONS = [
 const KM_RATE = 0.30; // gesetzliches Kilometergeld PKW
 
 // ---------- Storage helpers ----------
-async function loadAll() {
-  const res = await storage.get('trips-all');
-  return res ? JSON.parse(res.value) : [];
-}
-async function saveAll(trips) {
-  await storage.set('trips-all', JSON.stringify(trips));
-}
 async function saveReceiptImage(expenseId, dataUrl) {
   return await receiptStorage.upload(expenseId, dataUrl);
 }
@@ -144,14 +135,16 @@ async function loadReceiptImage(expenseId) {
   return await receiptStorage.download(expenseId);
 }
 
-async function deleteReceiptImage(expenseId) {
-  return await receiptStorage.delete(expenseId);
-}
-
 export default function App() {
-  const [user, setUser] = useState(null);
+  const [profile, setProfile] = useState(null);
+  const [accounts, setAccounts] = useState([]);
+  const [session, setSession] = useState(null);
+  const [recovery, setRecovery] = useState(false);
+  const [loadError, setLoadError] = useState('');
+  const [reload, setReload] = useState(0);
+  const writeInProgress = React.useRef(false);
   const [nameInput, setNameInput] = useState('');
-  const [adminPinInput, setAdminPinInput] = useState('');
+  const [password, setPassword] = useState('');
   const [loginError, setLoginError] = useState('');
   const [trips, setTrips] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -160,76 +153,121 @@ export default function App() {
   const [toast, setToast] = useState(null);
 
   useEffect(() => {
-    (async () => {
-      try {
-        const data = await loadAll();
-        setTrips(data);
-        setLoading(false);
-      } catch (error) {
-        console.error(error);
-        window.alert('Abrechnungen konnten nicht geladen werden. Bitte Seite neu laden.');
-      }
-    })();
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, nextSession) => {
+      setSession(nextSession);
+      if (event === 'PASSWORD_RECOVERY') setRecovery(true);
+    });
+    return () => subscription.unsubscribe();
   }, []);
 
-  const persist = useCallback(async (next) => {
-    try {
-      await saveAll(next);
-      setTrips(next);
-    } catch (error) {
-      console.error(error);
-      window.alert('Speichern fehlgeschlagen. Die Änderung wurde nicht bestätigt. Bitte erneut versuchen.');
-      throw error;
+  const identity = session?.user?.email;
+  useEffect(() => {
+    let active = true;
+    setProfile(null);
+    setAccounts([]);
+    setTrips([]);
+    setLoadError('');
+    if (!identity || recovery) {
+      setLoading(false);
+      return;
     }
-  }, []);
+    setLoading(true);
+    Promise.all([storage.profiles(), storage.list()]).then(([profiles, trips]) => {
+      if (!active) return;
+      const matched = profiles.find(row => row.email === identity.toLowerCase() && row.active);
+      if (!matched) {
+        setLoginError('Dieses Firmenkonto ist noch nicht freigeschaltet.');
+        return;
+      }
+      setProfile(matched);
+      setAccounts(profiles);
+      setTrips(trips);
+    }).catch(() => {
+      if (active) setLoadError('Abrechnungen konnten nicht geladen werden.');
+    }).finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [identity, recovery, reload]);
+
+  const persist = useCallback(async (next) => {
+    if (writeInProgress.current) throw new Error('Ein Speichervorgang läuft bereits.');
+    writeInProgress.current = true;
+    try {
+      setTrips(await storage.save(trips, next));
+    } catch (error) {
+      window.alert(error.code === '40001'
+        ? 'Die Abrechnung wurde inzwischen geändert. Bitte lade die Seite neu.'
+        : 'Speichern fehlgeschlagen. Bitte erneut versuchen.');
+      throw error;
+    } finally {
+      writeInProgress.current = false;
+    }
+  }, [trips]);
 
   const showToast = (msg) => {
     setToast(msg);
     setTimeout(() => setToast(null), 2500);
   };
 
-  const login = () => {
-    const n = nameInput.trim();
-    if (!n) return;
-
-    if (n === ADMIN_NAME) {
-      if (!ADMIN_PIN) {
-        setLoginError('Admin-PIN ist noch nicht eingerichtet.');
-        return;
-      }
-      if (adminPinInput !== ADMIN_PIN) {
-        setLoginError('Admin-PIN ist nicht korrekt.');
-        return;
-      }
-    }
-
+  const login = async (action = 'signIn') => {
+    const email = nameInput.trim().toLowerCase();
     setLoginError('');
-    setUser(n);
+    if (action !== 'recover' && !/^[^@\s]+@lade-zeit\.de$/.test(email)) {
+      setLoginError('Bitte gib deine LADE.ZEIT-Firmenadresse ein.');
+      return;
+    }
+    try {
+      if (action === 'recover') {
+        if (password.length < 12) throw new Error('Mindestens zwölf Zeichen erforderlich.');
+        const { error } = await supabase.auth.updateUser({ password });
+        if (error) throw error;
+        setRecovery(false);
+      } else if (action === 'reset') {
+        const { error } = await supabase.auth.resetPasswordForEmail(email, { redirectTo: window.location.origin });
+        if (error) throw error;
+        setLoginError('Wenn die Adresse registriert ist, erhältst du einen Link.');
+      } else if (action === 'register') {
+        if (password.length < 12) throw new Error('Mindestens zwölf Zeichen erforderlich.');
+        const { error } = await supabase.auth.signUp({ email, password, options: { emailRedirectTo: window.location.origin } });
+        if (error) throw error;
+        setLoginError('Bitte bestätige deine Firmenadresse über den Link in deinem Postfach.');
+      } else {
+        const { error } = await supabase.auth.signInWithPassword({ email, password });
+        if (error) throw error;
+      }
+      setPassword('');
+    } catch (error) {
+      setLoginError(password.length < 12 && ['register', 'recover'].includes(action)
+        ? 'Bitte verwende mindestens zwölf Zeichen.'
+        : 'Anmeldung oder Kontoverwaltung fehlgeschlagen. Bitte versuche es erneut.');
+    }
   };
 
-  const logout = () => {
-    setUser(null);
+  const logout = async () => {
+    await supabase.auth.signOut({ scope: 'local' });
+    setProfile(null);
+    setSession(null);
     setNameInput('');
-    setAdminPinInput('');
+    setPassword('');
     setLoginError('');
     setView('list');
     setActiveTrip(null);
   };
 
   if (loading) {
-    return (
-      <div style={styles.centerScreen}>
-        <div style={styles.loadingSpinner} />
-      </div>
-    );
+    return <div style={styles.centerScreen}><div style={styles.loadingSpinner} /></div>;
+  }
+  if (loadError) {
+    return <div style={styles.centerScreen}>
+      <p role="alert">{loadError}</p>
+      <button style={styles.secondaryBtn} onClick={() => setReload(count => count + 1)}>Erneut laden</button>
+    </div>;
+  }
+  if (!profile || recovery) {
+    return <LoginScreen nameInput={nameInput} setNameInput={setNameInput} password={password} setPassword={setPassword} loginError={loginError} onLogin={login} recovery={recovery} />;
   }
 
-  if (!user) {
-    return <LoginScreen nameInput={nameInput} setNameInput={setNameInput} adminPinInput={adminPinInput} setAdminPinInput={setAdminPinInput} loginError={loginError} onLogin={login} />;
-  }
-
-  const isAdmin = user === ADMIN_NAME;
-  const myTrips = isAdmin ? trips : trips.filter(t => t.employee === user);
+  const user = profile.name;
+  const isAdmin = profile.administrator;
 
   return (
     <div style={styles.app}>
@@ -237,7 +275,12 @@ export default function App() {
       <div style={styles.content}>
         {view === 'list' && (
           <TripList
-            trips={myTrips}
+            trips={trips}
+            accounts={accounts}
+            onAddEmployee={async (email, name) => {
+              await storage.addEmployee(email, name);
+              setAccounts(await storage.profiles());
+            }}
             isAdmin={isAdmin}
             onSelect={(t) => { setActiveTrip(t); setView('detail'); }}
             onNew={() => setView('new')}
@@ -258,6 +301,7 @@ export default function App() {
             user={user}
             onCancel={() => setView('list')}
             onSave={async (trip) => {
+              trip = { ...trip, employeeEmail: profile.email };
               const next = [trip, ...trips];
               await persist(next);
               setActiveTrip(trip);
@@ -270,12 +314,13 @@ export default function App() {
           <TripDetail
             trip={trips.find(t => t.id === activeTrip.id) || activeTrip}
             isAdmin={isAdmin}
+            reviewer={user}
+            isOwner={trips.find(t => t.id === activeTrip.id)?.employeeEmail?.trim().toLowerCase() === profile.email}
             onBack={() => setView('list')}
             onUpdate={async (updated) => {
               const original = trips.find(t => t.id === updated.id);
-              if (!isAdmin && original && (original.status === 'pending' || original.status === 'approved')) {
-                showToast('Diese Abrechnung ist gesperrt');
-                return;
+              if (!isAdmin && original && ['pending', 'approved'].includes(original.status)) {
+                throw new Error('Diese Abrechnung ist gesperrt.');
               }
               const next = trips.map(t => t.id === updated.id ? updated : t);
               await persist(next);
@@ -284,14 +329,12 @@ export default function App() {
             onDelete={async (id) => {
               const original = trips.find(t => t.id === id);
               const adminMayDeleteTest = isAdmin && isTestTrip(original);
-              const employeeMayDeleteDraft = !isAdmin && original && ['draft', 'rejected'].includes(original.status);
+              const employeeMayDeleteDraft = original?.employeeEmail?.trim().toLowerCase() === profile.email
+                && ['draft', 'rejected'].includes(original.status);
               if (!original || (!adminMayDeleteTest && !employeeMayDeleteDraft)) {
                 showToast('Diese Abrechnung kann nicht gelöscht werden');
                 return;
               }
-              await Promise.all((original.expenses || [])
-                .filter(expense => expense.hasReceipt)
-                .map(expense => deleteReceiptImage(expense.id)));
               const next = trips.filter(t => t.id !== id);
               await persist(next);
               setView('list');
@@ -307,37 +350,33 @@ export default function App() {
 }
 
 // ================= LOGIN =================
-function LoginScreen({ nameInput, setNameInput, adminPinInput, setAdminPinInput, loginError, onLogin }) {
+function LoginScreen({ nameInput, setNameInput, password, setPassword, loginError, onLogin, recovery }) {
+  const [busy, setBusy] = useState(false);
+  const run = async action => {
+    setBusy(true);
+    try { await onLogin(action); } finally { setBusy(false); }
+  };
   return (
     <div style={styles.loginScreen}>
-      <div style={styles.loginCard}>
+      <form style={styles.loginCard} onSubmit={event => {
+        event.preventDefault();
+        run(recovery ? 'recover' : 'signIn');
+      }}>
         <div style={styles.loginIcon}><Plane size={28} color="#F7F5F0" /></div>
         <h1 style={styles.loginTitle}>Reisekosten</h1>
-        <p style={styles.loginSub}>Erfassung & Abrechnung für unterwegs</p>
-        <input
-          style={styles.loginInput}
-          placeholder="Dein Name oder Kürzel"
-          value={nameInput}
-          onChange={e => setNameInput(e.target.value)}
-          onKeyDown={e => e.key === 'Enter' && onLogin()}
-          autoFocus
-        />
-
-        {nameInput.trim() === ADMIN_NAME && (
-          <input
-            style={styles.loginInput}
-            type="password"
-            placeholder="Admin-PIN"
-            value={adminPinInput}
-            onChange={e => setAdminPinInput(e.target.value)}
-            onKeyDown={e => e.key === 'Enter' && onLogin()}
-          />
-        )}
-
-        {loginError && <p style={styles.loginError}>{loginError}</p>}
-
-        <button style={styles.loginBtn} onClick={onLogin}>Anmelden</button>
-      </div>
+        <p style={styles.loginSub}>{recovery ? 'Neues Passwort festlegen' : 'Erfassung & Abrechnung für unterwegs'}</p>
+        {!recovery && <input style={styles.loginInput} type="email" placeholder="Firmen-E-Mail"
+          aria-label="Firmen-E-Mail" autoComplete="username" value={nameInput} onChange={e => setNameInput(e.target.value)} required />}
+        <input style={styles.loginInput} type="password" placeholder="Passwort" aria-label="Passwort"
+          autoComplete={recovery ? 'new-password' : 'current-password'} value={password}
+          onChange={e => setPassword(e.target.value)} required />
+        {loginError && <p role="status" style={styles.loginError}>{loginError}</p>}
+        <button style={styles.loginBtn} disabled={busy}>{recovery ? 'Passwort setzen' : 'Anmelden'}</button>
+        {!recovery && <div style={styles.formActions}>
+          <button type="button" style={styles.secondaryBtn} disabled={busy} onClick={() => run('register')}>Konto aktivieren</button>
+          <button type="button" style={styles.secondaryBtn} disabled={busy} onClick={() => run('reset')}>Passwort vergessen</button>
+        </div>}
+      </form>
     </div>
   );
 }
@@ -363,8 +402,22 @@ function TopBar({ user, isAdmin, view, setView, onLogout }) {
 }
 
 // ================= TRIP LIST =================
-function TripList({ trips, isAdmin, onSelect, onNew, onUpdateMany, showToast, onDismissFeedback }) {
-  const sorted = [...trips].sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+function TripList({ trips, accounts, onAddEmployee, isAdmin, onSelect, onNew, onUpdateMany, showToast, onDismissFeedback }) {
+  const [employee, setEmployee] = useState('');
+  const [query, setQuery] = useState('');
+  const [status, setStatus] = useState('');
+  const [email, setEmail] = useState('');
+  const [name, setName] = useState('');
+  const [adding, setAdding] = useState(false);
+  const [error, setError] = useState('');
+  const sorted = trips.filter(trip => !isAdmin || (
+    (!employee || (trip.employeeEmail || 'unassigned').trim().toLowerCase() === employee) &&
+    (!status || trip.status === status) &&
+    [trip.employee, trip.employeeEmail, trip.destination, trip.purpose].join(' ').toLowerCase().includes(query.trim().toLowerCase())
+  )).sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+  const historicalAccounts = new Map(trips.filter(trip => trip.employeeEmail)
+    .map(trip => [trip.employeeEmail.trim().toLowerCase(), trip.employee]));
+  accounts.forEach(account => historicalAccounts.set(account.email, account.name));
   const pending = trips.filter(t => t.status === 'pending').length;
   const feedbackTrip = !isAdmin
     ? sorted.find(t => !t.employeeFeedbackSeen && employeeFeedbackMeta(t))
@@ -399,11 +452,47 @@ function TripList({ trips, isAdmin, onSelect, onNew, onUpdateMany, showToast, on
         <PayrollPanel trips={trips} onUpdateMany={onUpdateMany} showToast={showToast} onSelect={onSelect} />
       )}
 
+      {isAdmin && <section style={styles.payrollPanel}>
+        <h2>Mitarbeiterakten</h2>
+        <Field label="Mitarbeiterakte"><select style={styles.input} value={employee} onChange={e => setEmployee(e.target.value)}>
+          <option value="">Alle Mitarbeiter</option>
+          <option value="unassigned">Ohne Firmenadresse</option>
+          {[...historicalAccounts].sort((a, b) => a[1].localeCompare(b[1], 'de')).map(([address, display]) =>
+            <option key={address} value={address}>{display} ({address})</option>)}
+        </select></Field>
+        <Field label="Suche"><input style={styles.input} type="search" value={query} onChange={e => setQuery(e.target.value)} /></Field>
+        <Field label="Status"><select style={styles.input} value={status} onChange={e => setStatus(e.target.value)}>
+          <option value="">Alle Status</option>
+          {['draft', 'pending', 'approved', 'rejected'].map(value => <option key={value} value={value}>{statusMeta(value).label}</option>)}
+        </select></Field>
+        <details>
+          <summary>Mitarbeiterakte anlegen</summary>
+          <form onSubmit={async e => {
+            e.preventDefault();
+            setAdding(true);
+            setError('');
+            try {
+              await onAddEmployee(email, name);
+              setEmployee(email.trim().toLowerCase());
+              setEmail('');
+              setName('');
+            } catch {
+              setError('Die Mitarbeiterakte konnte nicht angelegt werden.');
+            } finally { setAdding(false); }
+          }}>
+            <Field label="Name"><input style={styles.input} required value={name} onChange={e => setName(e.target.value)} /></Field>
+            <Field label="Firmen-E-Mail"><input style={styles.input} type="email" required value={email} onChange={e => setEmail(e.target.value)} /></Field>
+            {error && <p role="alert">{error}</p>}
+            <button style={styles.secondaryBtn} disabled={adding}>Akte anlegen</button>
+          </form>
+        </details>
+      </section>}
+
       {sorted.length === 0 ? (
         <div style={styles.emptyState}>
           <Plane size={40} color="#D8DCE3" />
           <p style={styles.emptyText}>Noch keine Reisen erfasst</p>
-          <p style={styles.emptySub}>Tippe unten auf + für deine erste Reisekostenabrechnung</p>
+          {!isAdmin && <p style={styles.emptySub}>Tippe unten auf + für deine erste Reisekostenabrechnung</p>}
         </div>
       ) : (
         <div style={styles.tripCards}>
@@ -411,12 +500,14 @@ function TripList({ trips, isAdmin, onSelect, onNew, onUpdateMany, showToast, on
         </div>
       )}
 
-      {!isAdmin && <button style={styles.fab} onClick={onNew}><Plus size={26} color="#F7F5F0" /></button>}
+      <button style={styles.fab} aria-label="Neue Reise" onClick={onNew}><Plus size={26} color="#F7F5F0" /></button>
     </div>
   );
 }
 
 function PayrollPanel({ trips, onUpdateMany, showToast, onSelect }) {
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState('');
   const [month, setMonth] = useState(new Date().toISOString().slice(0, 7));
   const monthTrips = trips.filter(t => t.status === 'approved' && payrollMonthForTrip(t) === month);
   const ready = monthTrips.filter(t => !t.payrollStatus || t.payrollStatus === 'ready');
@@ -428,6 +519,24 @@ function PayrollPanel({ trips, onUpdateMany, showToast, onSelect }) {
       .map(expense => ({ trip, expense }))
   );
   const unclassifiedExpenses = unclassifiedItems.length;
+
+  const exportMonth = async type => {
+    setExporting(true);
+    setExportError('');
+    try {
+      const base = 'Reisekosten_' + month;
+      if (type === 'pdf') {
+        downloadReport(await makeReport(monthTrips, 'LADE.ZEIT · Reisekosten ' + month), base + '.pdf', 'application/pdf');
+      } else if (type === 'xlsx') {
+        downloadReport(await makeSpreadsheet(monthTrips, month), base + '.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      } else {
+        const archive = await makeArchive(monthTrips, month, reference => receiptStorage.downloadBlob(reference));
+        downloadReport(archive, base + '.zip', 'application/zip');
+      }
+    } catch (error) {
+      setExportError(error.message.startsWith('Fehlende Belege') ? error.message : 'Der Monatsabschluss konnte nicht exportiert werden.');
+    } finally { setExporting(false); }
+  };
 
   const markSubmitted = async () => {
     if (ready.length === 0 || unclassifiedExpenses > 0) return;
@@ -494,6 +603,11 @@ function PayrollPanel({ trips, onUpdateMany, showToast, onSelect }) {
           >
             <Download size={15} /> Monats-CSV
           </button>
+          {[['pdf', 'Sammel-PDF'], ['xlsx', 'Excel'], ['zip', 'ZIP mit Belegen']].map(([type, label]) => (
+            <button key={type} type="button" style={styles.payrollSecondaryBtn}
+              disabled={exporting || unclassifiedExpenses > 0} onClick={() => exportMonth(type)}>{label}</button>
+          ))}
+          {exportError && <p role="alert">{exportError}</p>}
           {ready.length > 0 && (
             <button
               style={{ ...styles.payrollPrimaryBtn, opacity: unclassifiedExpenses > 0 ? 0.45 : 1 }}
@@ -611,6 +725,7 @@ function payrollMeta(status) {
 function NewTrip({ user, onCancel, onSave }) {
   const [destination, setDestination] = useState('');
   const [purpose, setPurpose] = useState('');
+  const [submitting, setSubmitting] = useState(false);
   const [startDate, setStartDate] = useState('');
   const [startTime, setStartTime] = useState('');
   const [endDate, setEndDate] = useState('');
@@ -627,7 +742,9 @@ function NewTrip({ user, onCancel, onSave }) {
     startDate <= endDate &&
     !(sameDay && endTime <= startTime);
 
-  const handleCreate = () => {
+  const handleCreate = async () => {
+    if (!canContinue || submitting) return;
+    setSubmitting(true);
     const days = calcDays(startDate, endDate, startTime, endTime);
 
     const meals = {};
@@ -656,7 +773,8 @@ function NewTrip({ user, onCancel, onSave }) {
       createdAt: new Date().toISOString(),
     };
 
-    onSave(trip);
+    try { await onSave(trip); } catch { /* The form stays open for retry. */ }
+    finally { setSubmitting(false); }
   };
 
   let durationText = '';
@@ -745,7 +863,7 @@ function NewTrip({ user, onCancel, onSave }) {
         <button style={styles.secondaryBtn} onClick={onCancel}>Abbrechen</button>
         <button
           style={{ ...styles.primaryBtn, opacity: canContinue ? 1 : 0.4 }}
-          disabled={!canContinue}
+          disabled={!canContinue || submitting}
           onClick={handleCreate}
         >
           Weiter
@@ -765,7 +883,7 @@ function Field({ label, children, style }) {
 }
 
 // ================= TRIP DETAIL =================
-function TripDetail({ trip, isAdmin, onBack, onUpdate, onDelete, showToast }) {
+function TripDetail({ trip, isAdmin, isOwner, reviewer, onBack, onUpdate, onDelete, showToast }) {
   const [tab, setTab] = useState('perdiem'); // perdiem | expenses
   const [showAddExpense, setShowAddExpense] = useState(false);
   const [showEditTrip, setShowEditTrip] = useState(false);
@@ -774,7 +892,7 @@ function TripDetail({ trip, isAdmin, onBack, onUpdate, onDelete, showToast }) {
   const [viewPhoto, setViewPhoto] = useState(null); // expenseId currently viewed full-screen
   const sm = statusMeta(trip.status);
   const total = tripTotal(trip);
-  const canEdit = !isAdmin && (trip.status === 'draft' || trip.status === 'rejected');
+  const canEdit = isOwner && (trip.status === 'draft' || trip.status === 'rejected');
   const canDeleteTest = isAdmin && isTestTrip(trip);
   const canClassifyPayment = isAdmin && (
     trip.status === 'pending' ||
@@ -790,31 +908,34 @@ function TripDetail({ trip, isAdmin, onBack, onUpdate, onDelete, showToast }) {
     const mealsMap = {};
     days.forEach(d => { mealsMap[d.date] = d.meals; });
     const recalced = calcPerDiem(rawDays, mealsMap);
-    onUpdate({ ...trip, perDiemDays: recalced });
+    onUpdate({ ...trip, perDiemDays: recalced }).catch(() => {});
   };
 
-  const addExpense = (expense) => {
-    if (!canEdit) return;
-    onUpdate({ ...trip, expenses: [...(trip.expenses || []), expense] });
+  const addExpense = async (expense) => {
+    if (!canEdit) throw new Error('Diese Abrechnung ist gesperrt.');
+    await onUpdate({ ...trip, expenses: [...(trip.expenses || []), expense] });
     setShowAddExpense(false);
   };
 
-  const removeExpense = (id) => {
+  const removeExpense = async (id) => {
     if (!canEdit) return;
-    onUpdate({ ...trip, expenses: trip.expenses.filter(e => e.id !== id) });
-    deleteReceiptImage(id);
+    try {
+      await onUpdate({ ...trip, expenses: trip.expenses.filter(e => e.id !== id) });
+    } catch {
+      return;
+    }
   };
 
-  const updateExpensePaidBy = (expenseId, paidBy) => {
+  const updateExpensePaidBy = async (expenseId, paidBy) => {
     if (!canClassifyPayment) return;
-    onUpdate({
+    try { await onUpdate({
       ...trip,
       expenses: (trip.expenses || []).map(expense => expense.id === expenseId ? { ...expense, paidBy } : expense),
-    });
+    }); } catch { return; }
     showToast('Zahlungsart gespeichert');
   };
 
-  const reviewTrip = (status, note = '') => {
+  const reviewTrip = async (status, note = '') => {
     const now = new Date().toISOString();
     const payrollFields = status === 'approved'
       ? {
@@ -827,35 +948,35 @@ function TripDetail({ trip, isAdmin, onBack, onUpdate, onDelete, showToast }) {
           payrollMonth: undefined,
           payrollStatusChangedAt: undefined,
         };
-    onUpdate({
+    try { await onUpdate({
       ...trip,
       status,
       ...payrollFields,
       adminNote: status === 'rejected' ? note.trim() : '',
       reviewedAt: now,
-      reviewedBy: ADMIN_NAME,
+      reviewedBy: reviewer,
       statusChangedAt: now,
       employeeFeedbackSeen: false,
       reviewHistory: [
         ...(trip.reviewHistory || []),
-        { status, note: note.trim(), reviewedAt: now, reviewedBy: ADMIN_NAME }
+        { status, note: note.trim(), reviewedAt: now, reviewedBy: reviewer }
       ]
-    });
+    }); } catch { return; }
     setShowRejectModal(false);
     showToast(status === 'approved' ? 'Reise genehmigt und gesperrt' : 'Zur Korrektur zurückgegeben');
   };
 
-  const submitForApproval = () => {
+  const submitForApproval = async () => {
     if (!employeeConfirmed) return;
     const now = new Date().toISOString();
-    onUpdate({
+    try { await onUpdate({
       ...trip,
       status: 'pending',
       submittedAt: now,
       employeeConfirmedAt: now,
       employeeConfirmedBy: trip.employee,
       adminNote: ''
-    });
+    }); } catch { return; }
     setEmployeeConfirmed(false);
     showToast('Zur Genehmigung eingereicht');
   };
@@ -915,7 +1036,7 @@ function TripDetail({ trip, isAdmin, onBack, onUpdate, onDelete, showToast }) {
         <div style={styles.adminNoteBox}>
           <div style={styles.adminNoteTitle}>Hinweis der Freigabe</div>
           <div style={styles.adminNoteText}>{trip.adminNote}</div>
-          {trip.reviewedAt && <div style={styles.adminNoteMeta}>{trip.reviewedBy || ADMIN_NAME} · {fmtDateTime(trip.reviewedAt)}</div>}
+          {trip.reviewedAt && <div style={styles.adminNoteMeta}>{trip.reviewedBy || 'Verwaltung'} · {fmtDateTime(trip.reviewedAt)}</div>}
         </div>
       )}
 
@@ -993,7 +1114,7 @@ function TripDetail({ trip, isAdmin, onBack, onUpdate, onDelete, showToast }) {
               <div style={styles.expenseRight}>
                 <div style={styles.expenseAmount}>{fmtEUR(e.amount)}</div>
                 {e.hasReceipt && (
-                  <button style={styles.photoIconBtn} onClick={() => setViewPhoto(e.id)}><ImageIcon size={15} color="#5B6270" /></button>
+                  <button style={styles.photoIconBtn} onClick={() => setViewPhoto(e.receiptPath || e.id)}><ImageIcon size={15} color="#5B6270" /></button>
                 )}
                 {canEdit && <button style={styles.trashBtn} onClick={() => removeExpense(e.id)}><Trash2 size={15} color="#C4C9D1" /></button>}
               </div>
@@ -1025,14 +1146,14 @@ function TripDetail({ trip, isAdmin, onBack, onUpdate, onDelete, showToast }) {
         )}
         <button style={styles.exportBtn} onClick={() => exportTripPDF(trip)}><FileText size={15} /> PDF</button>
         <button style={styles.exportBtn} onClick={() => exportTripCSV(trip)}><Download size={15} /> CSV</button>
-        {canEdit && <button style={styles.deleteBtn} onClick={() => { if (confirm('Reise wirklich löschen?')) onDelete(trip.id); }}><Trash2 size={15} /></button>}
+        {canEdit && <button style={styles.deleteBtn} onClick={() => { if (confirm('Reise wirklich löschen?')) onDelete(trip.id).catch(() => {}); }}><Trash2 size={15} /></button>}
       </div>
 
       {canDeleteTest && (
         <button
           style={styles.testDeleteBtn}
           onClick={() => {
-            if (confirm('Testantrag einschließlich der hochgeladenen Testbelege endgültig löschen?')) onDelete(trip.id);
+            if (confirm('Testantrag aus der Übersicht entfernen?')) onDelete(trip.id).catch(() => {});
           }}
         >
           <Trash2 size={15} /> Testantrag löschen
@@ -1159,48 +1280,36 @@ function RejectModal({ onClose, onReject }) {
 
 function PhotoViewerModal({ expenseId, onClose }) {
   const [src, setSrc] = useState(null);
+  const [failed, setFailed] = useState(false);
+  const isPdf = expenseId.endsWith('.pdf');
   useEffect(() => {
     let active = true;
-    loadReceiptImage(expenseId).then(url => { if (active) setSrc(url); });
-    return () => { active = false; };
+    let url;
+    loadReceiptImage(expenseId).then(result => {
+      url = result;
+      if (active) setSrc(url);
+      else URL.revokeObjectURL(url);
+    }).catch(() => { if (active) setFailed(true); });
+    return () => {
+      active = false;
+      if (url) URL.revokeObjectURL(url);
+    };
   }, [expenseId]);
 
   return (
     <div style={styles.photoViewerOverlay} onClick={onClose}>
-     {src ? (
-  <>
-    <img
-      src={src}
-      alt="Beleg"
-      style={styles.photoViewerImg}
-      onClick={e => e.stopPropagation()}
-    />
-
-    <a
-      href={src}
-      download={`Beleg-${expenseId}.jpg`}
-      onClick={e => e.stopPropagation()}
-      style={{
-        position: 'absolute',
-        bottom: '24px',
-        left: '50%',
-        transform: 'translateX(-50%)',
-        background: '#ffffff',
-        color: '#1A2332',
-        padding: '10px 18px',
-        borderRadius: '8px',
-        textDecoration: 'none',
-        fontWeight: 600,
-        zIndex: 10
-      }}
-    >
-      Beleg herunterladen
-    </a>
-  </>
-) : (
-        <div style={styles.loadingSpinner} />
+      {src && !isPdf && <img src={src} alt="Beleg" style={styles.photoViewerImg} onClick={e => e.stopPropagation()} />}
+      {src && (
+        <a
+          href={src}
+          download={expenseId.includes('.') ? expenseId : expenseId + '.jpg'}
+          onClick={e => e.stopPropagation()}
+          style={{ ...styles.secondaryBtn, position: 'absolute', bottom: 24 }}
+        >{isPdf ? 'Beleg als PDF herunterladen' : 'Beleg herunterladen'}</a>
       )}
-      <button style={styles.photoViewerClose} onClick={onClose}><X size={22} color="#fff" /></button>
+      {failed && <p role="alert" style={{ color: 'white' }}>Beleg konnte nicht geladen werden.</p>}
+      {!src && !failed && <div style={styles.loadingSpinner} />}
+      <button style={styles.photoViewerClose} aria-label="Schließen" onClick={onClose}><X size={22} color="#fff" /></button>
     </div>
   );
 }
@@ -1363,21 +1472,37 @@ function AddExpenseModal({ onClose, onAdd }) {
   const [date, setDate] = useState(new Date().toISOString().slice(0, 10));
   const [amount, setAmount] = useState('');
   const [km, setKm] = useState('');
-  const [photo, setPhoto] = useState(null); // data URL preview
+  const [attachment, setAttachment] = useState(null);
   const [uploading, setUploading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const pendingExpenseId = React.useRef(crypto.randomUUID());
+  const uploadedAttachment = React.useRef(null);
   const [paidBy, setPaidBy] = useState('employee');
 
   const handlePhotoSelect = async (e) => {
     const file = e.target.files && e.target.files[0];
     if (!file) return;
     setUploading(true);
+    setError('');
     try {
-      const dataUrl = await compressImage(file);
-      setPhoto(dataUrl);
-    } catch (err) {
-      console.error(err);
+      if (file.size === 0 || file.size > 20 * 1024 * 1024) {
+        throw new Error('Wähle eine Datei zwischen 1 Byte und 20 MB.');
+      }
+      const signature = await file.slice(0, 5).text();
+      if (signature === '%PDF-') {
+        setAttachment({ file: new Blob([file], { type: 'application/pdf' }), name: file.name });
+      } else if (file.type.startsWith('image/')) {
+        const preview = await compressImage(file, 1800, 0.85);
+        setAttachment({ file: await (await fetch(preview)).blob(), preview, name: file.name });
+      } else {
+        throw new Error('Bitte wähle ein Foto oder eine PDF-Datei.');
+      }
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : 'Das Foto konnte nicht gelesen werden.');
     } finally {
       setUploading(false);
+      e.target.value = '';
     }
   };
 
@@ -1392,32 +1517,46 @@ function AddExpenseModal({ onClose, onAdd }) {
   const canSave = computedAmount > 0 && date && (!isBewirtung || (attendees.trim() && occasion.trim()));
 
   const handleSave = async () => {
-    const expenseId = uid();
-    if (photo) {
-      await saveReceiptImage(expenseId, photo);
+    if (!canSave || uploading || saving) return;
+    setSaving(true);
+    setError('');
+    try {
+      let receiptPath;
+      if (attachment) {
+        if (uploadedAttachment.current?.attachment !== attachment) {
+          const path = await saveReceiptImage(crypto.randomUUID(), attachment.file);
+          uploadedAttachment.current = { attachment, path };
+        }
+        receiptPath = uploadedAttachment.current.path;
+      }
+      await onAdd({
+        id: pendingExpenseId.current,
+        category,
+        description: description.trim(),
+        date,
+        amount: Math.round(computedAmount * 100) / 100,
+        paidBy,
+        km: isKm ? parseFloat(km || 0) : undefined,
+        attendees: isBewirtung ? attendees.trim() : undefined,
+        occasion: isBewirtung ? occasion.trim() : undefined,
+        hasReceipt: Boolean(receiptPath),
+        receiptPath,
+        checkoutDate: isHotel && checkoutDate ? checkoutDate : undefined,
+        nights: isHotel ? nights : undefined,
+      });
+    } catch {
+      setError('Beleg oder Ausgabe konnte nicht gespeichert werden. Bitte erneut versuchen.');
+    } finally {
+      setSaving(false);
     }
-    onAdd({
-      id: expenseId,
-      category,
-      description: description.trim(),
-      date,
-      amount: Math.round(computedAmount * 100) / 100,
-      paidBy,
-      km: isKm ? parseFloat(km || 0) : undefined,
-      attendees: isBewirtung ? attendees.trim() : undefined,
-      occasion: isBewirtung ? occasion.trim() : undefined,
-      hasReceipt: !!photo,
-      checkoutDate: isHotel && checkoutDate ? checkoutDate : undefined,
-      nights: isHotel ? nights : undefined,
-    });
   };
 
   return (
-    <div style={styles.modalOverlay} onClick={onClose}>
+    <div style={styles.modalOverlay} onClick={saving ? undefined : onClose}>
       <div style={styles.modalCard} onClick={e => e.stopPropagation()}>
         <div style={styles.modalHeader}>
           <span style={styles.modalTitle}>Beleg hinzufügen</span>
-          <button style={styles.iconBtn} onClick={onClose}><X size={20} color="#8A8F98" /></button>
+          <button style={styles.iconBtn} onClick={saving ? undefined : onClose}><X size={20} color="#8A8F98" /></button>
         </div>
         <Field label="Kategorie">
           <select style={styles.input} value={category} onChange={e => setCategory(e.target.value)}>
@@ -1469,11 +1608,11 @@ function AddExpenseModal({ onClose, onAdd }) {
         {paidBy !== 'employee' && (
           <p style={styles.companyPaidHint}>Dieser Betrag wird dokumentiert, aber nicht an den Mitarbeiter ausgezahlt.</p>
         )}
-        <Field label="Beleg-Foto">
-          {photo ? (
+        <Field label="Beleg">
+          {attachment ? (
             <div style={styles.photoPreviewWrap}>
-              <img src={photo} alt="Beleg" style={styles.photoPreview} />
-              <button style={styles.photoRemoveBtn} onClick={() => setPhoto(null)}><X size={14} color="#fff" /></button>
+              {attachment.preview ? <img src={attachment.preview} alt="Beleg" style={styles.photoPreview} /> : <p>{attachment.name}</p>}
+              <button style={styles.photoRemoveBtn} disabled={saving} onClick={() => setAttachment(null)}><X size={14} color="#fff" /></button>
             </div>
           ) : (
             <div style={styles.photoSourceRow}>
@@ -1484,15 +1623,16 @@ function AddExpenseModal({ onClose, onAdd }) {
               </label>
               <label style={styles.photoChoiceBtn}>
                 <ImageIcon size={18} color="#5B6270" />
-                <span>Aus Fotos wählen</span>
-                <input type="file" accept="image/*" onChange={handlePhotoSelect} style={{ display: 'none' }} />
+                <span>Foto oder PDF wählen</span>
+                <input type="file" accept="image/*,application/pdf,.pdf" onChange={handlePhotoSelect} style={{ display: 'none' }} />
               </label>
             </div>
           )}
         </Field>
+        {error && <p role="alert" style={styles.loginError}>{error}</p>}
         <div style={styles.formActions}>
-          <button style={styles.secondaryBtn} onClick={onClose}>Abbrechen</button>
-          <button style={{ ...styles.primaryBtn, opacity: canSave ? 1 : 0.4 }} disabled={!canSave} onClick={handleSave}>Speichern</button>
+          <button style={styles.secondaryBtn} onClick={saving ? undefined : onClose}>Abbrechen</button>
+          <button style={{ ...styles.primaryBtn, opacity: canSave ? 1 : 0.4 }} disabled={!canSave || saving || uploading} onClick={handleSave}>{saving ? 'Wird gespeichert…' : 'Speichern'}</button>
         </div>
       </div>
     </div>
@@ -1501,7 +1641,11 @@ function AddExpenseModal({ onClose, onAdd }) {
 
 // ================= EXPORT =================
 function downloadCSV(lines, filename) {
-  const csv = lines.map(row => row.map(cell => `"${String(cell ?? '').replace(/"/g, '""')}"`).join(';')).join('\n');
+  const csv = lines.map(row => row.map(cell => {
+    const raw = String(cell ?? '');
+    const safe = /^[\s]*[=+@-]/.test(raw) && !/^-?\d+([.,]\d+)?$/.test(raw) ? "'" + raw : raw;
+    return '"' + safe.replace(/"/g, '""') + '"';
+  }).join(';')).join('\n');
   const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -1589,7 +1733,7 @@ function exportTripCSV(trip) {
   lines.push(['Zeitraum', `${fmtDate(trip.startDate)}${trip.startTime ? ' ' + trip.startTime + ' Uhr' : ''} - ${fmtDate(trip.endDate)}${trip.endTime ? ' ' + trip.endTime + ' Uhr' : ''}`]);
   lines.push(['Status', statusMeta(trip.status).label]);
   lines.push(['Vom Mitarbeiter bestätigt', trip.employeeConfirmedAt ? `${trip.employeeConfirmedBy || trip.employee}, ${fmtDateTime(trip.employeeConfirmedAt)}` : 'Nicht dokumentiert']);
-  lines.push(['Geprüft von', trip.reviewedAt ? `${trip.reviewedBy || ADMIN_NAME}, ${fmtDateTime(trip.reviewedAt)}` : '']);
+  lines.push(['Geprüft von', trip.reviewedAt ? `${trip.reviewedBy || 'Verwaltung'}, ${fmtDateTime(trip.reviewedAt)}` : '']);
   if (trip.status === 'approved') {
     lines.push(['Auszahlungsbetrag Mitarbeiter', employeeReimbursementTotal(trip).toFixed(2)]);
     lines.push(['Abrechnungsmonat', payrollMonthForTrip(trip)]);
@@ -1615,58 +1759,13 @@ function exportTripCSV(trip) {
   downloadCSV(lines, `Reisekosten_${trip.employee}_${trip.destination}_${trip.startDate}.csv`);
 }
 
-function exportTripPDF(trip) {
-  const perDiemTotal = trip.perDiemDays.reduce((s, d) => s + d.amount, 0);
-  const expTotal = (trip.expenses || []).reduce((s, e) => s + e.amount, 0);
-  const total = perDiemTotal + expTotal;
-  const reimbursement = employeeReimbursementTotal(trip);
-
-  const win = window.open('', '_blank');
-  win.document.write(`
-    <html><head><title>Reisekostenabrechnung ${trip.destination}</title>
-    <style>
-      body { font-family: Georgia, serif; padding: 40px; color: #1A2332; max-width: 700px; margin: auto; }
-      h1 { font-size: 22px; border-bottom: 2px solid #1A2332; padding-bottom: 10px; }
-      .meta { margin: 16px 0; font-size: 14px; }
-      .meta div { margin-bottom: 4px; }
-      table { width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 13px; }
-      th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #E5E5E5; }
-      th { background: #F7F5F0; }
-      .total { font-size: 18px; font-weight: bold; text-align: right; margin-top: 20px; border-top: 2px solid #1A2332; padding-top: 10px; }
-      .section-title { font-weight: bold; margin-top: 24px; margin-bottom: 8px; color: #C9A24B; }
-    </style>
-    </head><body>
-    <h1>Reisekostenabrechnung</h1>
-    <div class="meta">
-      <div><strong>Mitarbeiter:</strong> ${trip.employee}</div>
-      <div><strong>Ziel:</strong> ${trip.destination}</div>
-      <div><strong>Anlass:</strong> ${trip.purpose || '—'}</div>
-      <div><strong>Zeitraum:</strong> ${fmtDate(trip.startDate)}${trip.startTime ? ' · ' + trip.startTime + ' Uhr' : ''} – ${fmtDate(trip.endDate)}${trip.endTime ? ' · ' + trip.endTime + ' Uhr' : ''}</div>
-      <div><strong>Status:</strong> ${statusMeta(trip.status).label}</div>
-      ${trip.status === 'approved' ? `<div><strong>Auszahlung an Mitarbeiter:</strong> ${fmtEUR(reimbursement)}</div>` : ''}
-      ${trip.status === 'approved' ? `<div><strong>Gehaltsabrechnung:</strong> ${formatPayrollMonth(payrollMonthForTrip(trip))} · ${payrollMeta(trip.payrollStatus || 'ready').label}</div>` : ''}
-      <div><strong>Mitarbeiterbestätigung:</strong> ${trip.employeeConfirmedAt ? `${trip.employeeConfirmedBy || trip.employee}, ${fmtDateTime(trip.employeeConfirmedAt)}` : 'Nicht dokumentiert'}</div>
-      ${trip.reviewedAt ? `<div><strong>Geprüft von:</strong> ${trip.reviewedBy || ADMIN_NAME}, ${fmtDateTime(trip.reviewedAt)}</div>` : ''}
-      ${trip.adminNote ? `<div><strong>Hinweis der Freigabe:</strong> ${trip.adminNote}</div>` : ''}
-    </div>
-
-    <div class="section-title">Verpflegungsmehraufwand</div>
-    <table>
-      <tr><th>Datum</th><th>Typ</th><th>Grundbetrag</th><th>Kürzung</th><th>Betrag</th></tr>
-      ${trip.perDiemDays.map(d => `<tr><td>${fmtDate(d.date)}</td><td>${d.type === 'arrival' ? 'Anreise' : d.type === 'departure' ? 'Abreise' : d.type === 'single' ? 'Eintägig' : 'Voller Tag'}</td><td>${fmtEUR(d.base)}</td><td>${fmtEUR(d.cut)}</td><td>${fmtEUR(d.amount)}</td></tr>`).join('')}
-    </table>
-
-    <div class="section-title">Belege</div>
-    <table>
-      <tr><th>Datum</th><th>Kategorie</th><th>Beschreibung</th><th>Bezahlt durch</th><th>Betrag</th></tr>
-      ${(trip.expenses || []).length === 0 ? '<tr><td colspan="5">Keine Belege</td></tr>' : trip.expenses.map(e => `<tr><td>${e.checkoutDate ? fmtDate(e.date) + ' – ' + fmtDate(e.checkoutDate) + ' (' + e.nights + ' Nächte)' : fmtDate(e.date)}</td><td>${e.category}</td><td>${e.description || '—'}${e.occasion ? '<br>' + e.occasion + ' · ' + (e.attendees || '') : ''}</td><td>${paidByLabel(e.paidBy)}</td><td>${fmtEUR(e.amount)}</td></tr>`).join('')}
-    </table>
-
-    <div class="total">Gesamtsumme: ${fmtEUR(total)}${trip.status === 'approved' ? `<br><span style="font-size:14px">Auszahlung an Mitarbeiter: ${fmtEUR(reimbursement)}</span>` : ''}</div>
-    </body></html>
-  `);
-  win.document.close();
-  setTimeout(() => win.print(), 300);
+async function exportTripPDF(trip) {
+  try {
+    const bytes = await makeReport([trip], 'LADE.ZEIT · Reisekostenabrechnung');
+    downloadReport(bytes, 'Reisekosten_' + trip.id + '.pdf', 'application/pdf');
+  } catch {
+    window.alert('Die PDF konnte nicht erstellt werden.');
+  }
 }
 
 // ================= STYLES =================
@@ -1675,7 +1774,7 @@ const GOLD = '#C9A24B';
 const OFFWHITE = '#F7F5F0';
 
 const styles = {
-  app: { fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif', background: OFFWHITE, minHeight: '100vh', maxWidth: 480, margin: '0 auto', position: 'relative', color: NAVY },
+  app: { fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif', background: OFFWHITE, minHeight: '100vh', maxWidth: 960, margin: '0 auto', position: 'relative', color: NAVY },
   centerScreen: { display: 'flex', alignItems: 'center', justifyContent: 'center', height: '100vh', background: OFFWHITE },
   loadingSpinner: { width: 32, height: 32, border: `3px solid ${GOLD}33`, borderTopColor: GOLD, borderRadius: '50%', animation: 'spin 0.8s linear infinite' },
 
