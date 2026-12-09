@@ -130,19 +130,11 @@ const KM_RATE = 0.30; // gesetzliches Kilometergeld PKW
 
 // ---------- Storage helpers ----------
 async function loadAll() {
-  try {
-    const res = await storage.get('trips-all');
-    return res ? JSON.parse(res.value) : [];
-  } catch (e) {
-    return [];
-  }
+  const res = await storage.get('trips-all');
+  return res ? JSON.parse(res.value) : [];
 }
 async function saveAll(trips) {
-  try {
-    await storage.set('trips-all', JSON.stringify(trips));
-  } catch (e) {
-    console.error('Speichern fehlgeschlagen', e);
-  }
+  await storage.set('trips-all', JSON.stringify(trips));
 }
 async function saveReceiptImage(expenseId, dataUrl) {
   return await receiptStorage.upload(expenseId, dataUrl);
@@ -169,15 +161,26 @@ export default function App() {
 
   useEffect(() => {
     (async () => {
-      const data = await loadAll();
-      setTrips(data);
-      setLoading(false);
+      try {
+        const data = await loadAll();
+        setTrips(data);
+        setLoading(false);
+      } catch (error) {
+        console.error(error);
+        window.alert('Abrechnungen konnten nicht geladen werden. Bitte Seite neu laden.');
+      }
     })();
   }, []);
 
   const persist = useCallback(async (next) => {
-    setTrips(next);
-    await saveAll(next);
+    try {
+      await saveAll(next);
+      setTrips(next);
+    } catch (error) {
+      console.error(error);
+      window.alert('Speichern fehlgeschlagen. Die Änderung wurde nicht bestätigt. Bitte erneut versuchen.');
+      throw error;
+    }
   }, []);
 
   const showToast = (msg) => {
