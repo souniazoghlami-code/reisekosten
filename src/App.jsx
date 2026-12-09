@@ -218,6 +218,27 @@ export default function App() {
   const login = async (action = 'signIn') => {
     const email = nameInput.trim().toLowerCase();
     setLoginError('');
+    if (action === 'admin') {
+      try {
+        const response = await fetch('/api/admin-login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pin: password }),
+        });
+        if (!response.ok) {
+          setLoginError(response.status === 429 ? 'Zu viele Anmeldungen. Warte bitte fünf Minuten.'
+            : response.status === 401 ? 'Die Admin-PIN ist ungültig.' : 'Der Admin-Zugang ist gerade nicht verfügbar.');
+          return;
+        }
+        const { access_token, refresh_token } = await response.json();
+        const { error } = await supabase.auth.setSession({ access_token, refresh_token });
+        if (error) throw error;
+        setPassword('');
+      } catch {
+        setLoginError('Der Admin-Zugang ist gerade nicht verfügbar.');
+      }
+      return;
+    }
     if (action !== 'recover' && !/^[^@\s]+@lade-zeit\.de$/.test(email)) {
       setLoginError('Bitte gib deine LADE.ZEIT-Firmenadresse ein.');
       return;
@@ -359,6 +380,8 @@ export default function App() {
 // ================= LOGIN =================
 function LoginScreen({ nameInput, setNameInput, password, setPassword, loginError, onLogin, recovery }) {
   const [busy, setBusy] = useState(false);
+  const [adminMode, setAdminMode] = useState(false);
+  const usePin = adminMode && !recovery;
   const run = async action => {
     setBusy(true);
     try { await onLogin(action); } finally { setBusy(false); }
@@ -367,22 +390,27 @@ function LoginScreen({ nameInput, setNameInput, password, setPassword, loginErro
     <div style={styles.loginScreen}>
       <form style={styles.loginCard} onSubmit={event => {
         event.preventDefault();
-        run(recovery ? 'recover' : 'signIn');
+        run(recovery ? 'recover' : usePin ? 'admin' : 'signIn');
       }}>
         <div style={styles.loginIcon}><Plane size={28} color="#F7F5F0" /></div>
         <h1 style={styles.loginTitle}>Reisekosten</h1>
         <p style={styles.loginSub}>{recovery ? 'Neues Passwort festlegen' : 'Erfassung & Abrechnung für unterwegs'}</p>
-        {!recovery && <input style={styles.loginInput} type="email" placeholder="Firmen-E-Mail"
+        {!recovery && !usePin && <input style={styles.loginInput} type="email" placeholder="Firmen-E-Mail"
           aria-label="Firmen-E-Mail" autoComplete="username" value={nameInput} onChange={e => setNameInput(e.target.value)} required />}
-        <input style={styles.loginInput} type="password" placeholder="Passwort" aria-label="Passwort"
+        <input style={styles.loginInput} type="password" placeholder={usePin ? 'Admin-PIN' : 'Passwort'}
+          aria-label={usePin ? 'Admin-PIN' : 'Passwort'} inputMode={usePin ? 'numeric' : undefined}
           autoComplete={recovery ? 'new-password' : 'current-password'} value={password}
           onChange={e => setPassword(e.target.value)} required />
         {loginError && <p role="status" style={styles.loginError}>{loginError}</p>}
         <button style={styles.loginBtn} disabled={busy}>{recovery ? 'Passwort setzen' : 'Anmelden'}</button>
-        {!recovery && <div style={styles.formActions}>
+        {!recovery && !usePin && <div style={styles.formActions}>
           <button type="button" style={styles.secondaryBtn} disabled={busy} onClick={() => run('register')}>Konto aktivieren</button>
           <button type="button" style={styles.secondaryBtn} disabled={busy} onClick={() => run('reset')}>Passwort vergessen</button>
         </div>}
+        {!recovery && <button type="button" style={styles.secondaryBtn} disabled={busy} onClick={() => {
+          setPassword('');
+          setAdminMode(!usePin);
+        }}>{usePin ? 'Mitarbeiter anmelden' : 'Admin'}</button>}
       </form>
     </div>
   );
