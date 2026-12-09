@@ -82,6 +82,13 @@ function toLocalISODate(date) {
   return `${y}-${m}-${d}`;
 }
 
+function businessMonth(date = new Date()) {
+  const parts = new Intl.DateTimeFormat('de-DE', {
+    timeZone: 'Europe/Berlin', year: 'numeric', month: '2-digit',
+  }).formatToParts(date);
+  return parts.find(part => part.type === 'year').value + '-' + parts.find(part => part.type === 'month').value;
+}
+
 function uid() {
   return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 }
@@ -99,7 +106,7 @@ function compressImage(file, maxWidth = 1000, quality = 0.65) {
     reader.onload = (e) => {
       const img = new Image();
       img.onload = () => {
-        const scale = Math.min(1, maxWidth / img.width);
+        const scale = Math.min(1, maxWidth / Math.max(img.width, img.height));
         const canvas = document.createElement('canvas');
         canvas.width = img.width * scale;
         canvas.height = img.height * scale;
@@ -508,7 +515,7 @@ function TripList({ trips, accounts, onAddEmployee, isAdmin, onSelect, onNew, on
 function PayrollPanel({ trips, onUpdateMany, showToast, onSelect }) {
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState('');
-  const [month, setMonth] = useState(new Date().toISOString().slice(0, 7));
+  const [month, setMonth] = useState(businessMonth);
   const monthTrips = trips.filter(t => t.status === 'approved' && payrollMonthForTrip(t) === month);
   const ready = monthTrips.filter(t => !t.payrollStatus || t.payrollStatus === 'ready');
   const submitted = monthTrips.filter(t => t.payrollStatus === 'submitted' || t.payrollStatus === 'paid');
@@ -541,14 +548,14 @@ function PayrollPanel({ trips, onUpdateMany, showToast, onSelect }) {
   const markSubmitted = async () => {
     if (ready.length === 0 || unclassifiedExpenses > 0) return;
     const now = new Date().toISOString();
-    await onUpdateMany(ready.map(trip => ({
+    try { await onUpdateMany(ready.map(trip => ({
       ...trip,
       payrollMonth: month,
       payrollStatus: 'submitted',
       payrollSubmittedAt: now,
       payrollStatusChangedAt: now,
       employeeFeedbackSeen: false,
-    })));
+    }))); } catch { return; }
     showToast(`${ready.length} Abrechnung${ready.length === 1 ? '' : 'en'} als übermittelt markiert`);
   };
 
@@ -940,7 +947,7 @@ function TripDetail({ trip, isAdmin, isOwner, reviewer, onBack, onUpdate, onDele
     const payrollFields = status === 'approved'
       ? {
           payrollStatus: 'ready',
-          payrollMonth: now.slice(0, 7),
+          payrollMonth: businessMonth(),
           payrollStatusChangedAt: now,
         }
       : {
@@ -1164,8 +1171,8 @@ function TripDetail({ trip, isAdmin, isOwner, reviewer, onBack, onUpdate, onDele
         <EditTripModal
           trip={trip}
           onClose={() => setShowEditTrip(false)}
-          onSave={(updatedTrip) => {
-            onUpdate(updatedTrip);
+          onSave={async updatedTrip => {
+            try { await onUpdate(updatedTrip); } catch { return; }
             setShowEditTrip(false);
             showToast('Reise aktualisiert');
           }}
@@ -1192,16 +1199,17 @@ function PayrollStatusBox({ trip, isAdmin, onUpdate, showToast }) {
   const companyPaid = Math.max(0, tripTotal(trip) - reimbursement);
   const unclassifiedExpenses = (trip.expenses || []).filter(expense => !expense.paidBy).length;
 
-  const updatePayroll = () => {
+  const updatePayroll = async () => {
+    if (unclassifiedExpenses > 0) return;
     const now = new Date().toISOString();
-    onUpdate({
+    try { await onUpdate({
       ...trip,
       payrollStatus: 'submitted',
       payrollMonth: month,
       payrollSubmittedAt: now,
       payrollStatusChangedAt: now,
       employeeFeedbackSeen: false,
-    });
+    }); } catch { return; }
     showToast('An Gehaltsabrechnung übermittelt');
   };
 
@@ -1228,12 +1236,14 @@ function PayrollStatusBox({ trip, isAdmin, onUpdate, showToast }) {
           <input
             type="month"
             value={month}
-            onChange={e => onUpdate({ ...trip, payrollMonth: e.target.value })}
+            onChange={e => {
+              if (e.target.value) onUpdate({ ...trip, payrollMonth: e.target.value }).catch(() => {});
+            }}
             style={styles.monthInput}
             aria-label="Abrechnungsmonat ändern"
           />
           {payrollStatus === 'ready' && (
-            <button style={styles.payrollPrimaryBtn} onClick={updatePayroll}>Als übermittelt markieren</button>
+            <button style={styles.payrollPrimaryBtn} onClick={updatePayroll} disabled={unclassifiedExpenses > 0}>Als übermittelt markieren</button>
           )}
         </div>
       )}

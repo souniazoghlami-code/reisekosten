@@ -8,7 +8,8 @@ create table public.reisekosten_profiles (
 );
 insert into public.reisekosten_profiles (email, name, administrator) values
   ('sonia.zoghlami@lade-zeit.de', 'Sonia Zoghlami', true),
-  ('marvin.beccard@lade-zeit.de', 'Marvin Beccard', true);
+  ('marvin.beccard@lade-zeit.de', 'Marvin Beccard', true),
+  ('bastian.goerdes@lade-zeit.de', 'Bastian Gördes', false);
 
 create function public.reisekosten_email() returns text
 language sql stable security definer set search_path = '' as $$

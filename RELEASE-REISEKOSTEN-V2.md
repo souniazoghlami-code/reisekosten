@@ -15,3 +15,10 @@ Sieben Dateien sind anhand der Ausgaben-IDs zugeordnet. Von 21 weiteren Dateien 
 5. Schreibvorgänge über die alte App anhalten, `supabase/reisekosten-cutover.sql` ausführen und die V2 bereitstellen. Das Skript importiert den aktuellen zentralen Bestand und entzieht der anonymen Rolle den Zugriff auf Altdaten und Altbelege. Der alte persönliche Zugang per Name beziehungsweise öffentlich eingebundener PIN entfällt. Vercel-Umgebungsvariable `VITE_ADMIN_PIN` aus dem neuen Deployment entfernen. Danach Besitzgrenzen, Abrechnungen, Belege und Monatsabschluss gegen die Produktionsumgebung prüfen.
 
 Die V2 markiert Abrechnungen nach manueller Übergabe. Sie versendet keine Unterlagen an den Steuerberater.
+
+## Verifikation in der Entwicklung
+
+- Der Produktionsbuild von Vite war erfolgreich. Der Excel-Export wird bei Bedarf geladen und erzeugt einen Hinweis zur Größe des separaten Exportpakets.
+- Die PostgreSQL-Tests mit synthetischen Konten deckten Altimport, Administratoren, Fremdzugriff, anonyme Zugriffe nach der Umschaltung, Belegeigentum, konkurrierende Schreibvorgänge und die E-Mail-Warteschlange ab.
+- Die Browserprüfungen liefen in Chromium mit iPhone-13-, Pixel-7- und Desktop-Profil. Dabei wurden Anmeldung, Mitarbeiterakte bzw. Admin-Suche und auf mobilen Profilen der PDF-Upload einschließlich Uploadfehler, Speicherfehler und Wiederholung getestet. Kamera auf physischen Geräten und Zustellung echter E-Mails erfordern einen Test gegen die konfigurierte Vorschau.
+- Die PDF-Datei wurde erneut geöffnet, die XLSX-Zahlen und ZIP-Dateiinhalte wurden eingelesen. Der ZIP-Test prüfte auch den Abbruch mit Meldung, wenn ein referenzierter Beleg fehlt.
