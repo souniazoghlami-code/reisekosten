@@ -160,7 +160,8 @@ export default function App() {
   const [trips, setTrips] = useState([]);
   const [loading, setLoading] = useState(true);
   const [view, setView] = useState('list'); // list | new | detail | admin
-  const [activeTrip, setActiveTrip] = useState(null);
+  const [activeTripId, setActiveTripId] = useState(null);
+  const activeTrip = trips.find(trip => trip.id === activeTripId);
   const [toast, setToast] = useState(null);
 
   useEffect(() => {
@@ -170,6 +171,32 @@ export default function App() {
     });
     return () => subscription.unsubscribe();
   }, []);
+
+  useEffect(() => {
+    const restoreView = () => {
+      const route = window.history.state?.reisekosten;
+      setView(route?.view === 'detail' || route?.view === 'new' ? route.view : 'list');
+      setActiveTripId(route?.tripId ?? null);
+    };
+    restoreView();
+    window.addEventListener('popstate', restoreView);
+    return () => window.removeEventListener('popstate', restoreView);
+  }, []);
+
+  const navigate = (nextView, tripId = null, replace = false) => {
+    const method = replace ? 'replaceState' : 'pushState';
+    window.history[method]({ ...window.history.state, reisekosten: { view: nextView, tripId } }, '');
+    setView(nextView);
+    setActiveTripId(tripId);
+  };
+
+  const returnToList = () => {
+    if (window.history.state?.reisekosten?.view === 'list' || !window.history.state?.reisekosten) {
+      navigate('list', null, true);
+    } else {
+      window.history.back();
+    }
+  };
 
   const identity = session?.user?.email;
   useEffect(() => {
@@ -281,8 +308,7 @@ export default function App() {
     setNameInput('');
     setPassword('');
     setLoginError('');
-    setView('list');
-    setActiveTrip(null);
+    navigate('list', null, true);
   };
 
   if (loading) {
@@ -300,12 +326,13 @@ export default function App() {
 
   const user = profile.name;
   const isAdmin = profile.administrator;
+  const currentView = view === 'detail' && !activeTrip ? 'list' : view;
 
   return (
     <div style={styles.app}>
-      <TopBar user={user} isAdmin={isAdmin} view={view} setView={setView} onLogout={logout} />
+      <TopBar user={user} isAdmin={isAdmin} view={currentView} onBack={returnToList} onLogout={logout} />
       <div style={styles.content}>
-        {view === 'list' && (
+        {currentView === 'list' && (
           <TripList
             trips={trips}
             accounts={accounts}
@@ -314,8 +341,8 @@ export default function App() {
               setAccounts(await storage.profiles());
             }}
             isAdmin={isAdmin}
-            onSelect={(t) => { setActiveTrip(t); setView('detail'); }}
-            onNew={() => setView('new')}
+            onSelect={trip => navigate('detail', trip.id)}
+            onNew={() => navigate('new')}
             onUpdateMany={async (updates) => {
               const byId = new Map(updates.map(item => [item.id, item]));
               const next = trips.map(t => byId.get(t.id) || t);
@@ -328,27 +355,26 @@ export default function App() {
             }}
           />
         )}
-        {view === 'new' && (
+        {currentView === 'new' && (
           <NewTrip
             user={user}
-            onCancel={() => setView('list')}
+            onCancel={returnToList}
             onSave={async (trip) => {
               trip = { ...trip, employeeEmail: profile.email };
               const next = [trip, ...trips];
               await persist(next);
-              setActiveTrip(trip);
-              setView('detail');
+              navigate('detail', trip.id, true);
               showToast('Reise gespeichert');
             }}
           />
         )}
-        {view === 'detail' && activeTrip && (
+        {currentView === 'detail' && activeTrip && (
           <TripDetail
-            trip={trips.find(t => t.id === activeTrip.id) || activeTrip}
+            trip={activeTrip}
             isAdmin={isAdmin}
             reviewer={user}
             isOwner={trips.find(t => t.id === activeTrip.id)?.employeeEmail?.trim().toLowerCase() === profile.email}
-            onBack={() => setView('list')}
+            onBack={returnToList}
             onUpdate={async (updated) => {
               const original = trips.find(t => t.id === updated.id);
               if (!isAdmin && original && ['pending', 'approved'].includes(original.status)) {
@@ -356,7 +382,6 @@ export default function App() {
               }
               const next = trips.map(t => t.id === updated.id ? updated : t);
               await persist(next);
-              setActiveTrip(updated);
             }}
             onDelete={async (id) => {
               const original = trips.find(t => t.id === id);
@@ -369,7 +394,7 @@ export default function App() {
               }
               const next = trips.filter(t => t.id !== id);
               await persist(next);
-              setView('list');
+              returnToList();
               showToast('Reise gelöscht');
             }}
             showToast={showToast}
@@ -421,12 +446,12 @@ function LoginScreen({ nameInput, setNameInput, password, setPassword, loginErro
 }
 
 // ================= TOP BAR =================
-function TopBar({ user, isAdmin, view, setView, onLogout }) {
+function TopBar({ user, isAdmin, view, onBack, onLogout }) {
   return (
     <div style={styles.topBar}>
       <div style={styles.topBarLeft}>
         {view !== 'list' ? (
-          <button style={styles.iconBtn} onClick={() => setView('list')}><ChevronLeft size={22} color="#1A2332" /></button>
+          <button style={styles.iconBtn} onClick={onBack} aria-label="Zurück zur Übersicht"><ChevronLeft size={22} color="#1A2332" /></button>
         ) : (
           <div style={styles.topBarIcon}><Plane size={16} color="#F7F5F0" /></div>
         )}
