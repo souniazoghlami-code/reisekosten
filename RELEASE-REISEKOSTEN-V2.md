@@ -22,3 +22,9 @@ Die V2 markiert Abrechnungen nach manueller Übergabe. Sie versendet keine Unter
 - Die PostgreSQL-Tests mit synthetischen Konten deckten Altimport, Administratoren, Fremdzugriff, anonyme Zugriffe nach der Umschaltung, Belegeigentum, konkurrierende Schreibvorgänge und die E-Mail-Warteschlange ab.
 - Die Browserprüfungen liefen in Chromium mit iPhone-13-, Pixel-7- und Desktop-Profil. Dabei wurden Anmeldung, Mitarbeiterakte bzw. Admin-Suche und auf mobilen Profilen der PDF-Upload einschließlich Uploadfehler, Speicherfehler und Wiederholung getestet. Kamera auf physischen Geräten und Zustellung echter E-Mails erfordern einen Test gegen die konfigurierte Vorschau.
 - Die PDF-Datei wurde erneut geöffnet, die XLSX-Zahlen und ZIP-Dateiinhalte wurden eingelesen. Der ZIP-Test prüfte auch den Abbruch mit Meldung, wenn ein referenzierter Beleg fehlt.
+
+## Eingangsbenachrichtigung und Monatsübersicht
+
+- Beim erfolgreichen Einreichen erzeugt die Datenbank eine Eingangsbestätigung für den Mitarbeiter und eine Nachricht an Sonia. Ein Aufruf des Mail-Workers durch Supabase Cron alle fünf Minuten verschickt die Nachrichten, sobald der Firmenabsender eingerichtet ist.
+- Für Monatsübersichten `REISEKOSTEN_MONTHLY_START` auf den ersten gewünschten Berichtsmonat im Format `JJJJ-MM` setzen. Der Worker sendet ab dem ersten Tag des Folgemonats je aktivem Mitarbeiter mit bestätigter Firmenadresse eine persönliche Übersicht. Die Abgrenzung erfolgt nach dem zuletzt gespeicherten Einreichungszeitpunkt in der Zeitzone Europe/Berlin. Die Übersicht enthält Reisename, Einreichungsdatum, Status und eingereichte Summe. Auch ein Monat ohne Einreichungen wird ausgewiesen.
+- Die Monatsübersicht gibt den Stand zum Zeitpunkt ihrer Erstellung wieder. Sie enthält eine Summe der Einreichungen und übernimmt keine Zahlungsbestätigung. Die gemeinsame Admin-Kennung erhält keine Monatsübersicht.
