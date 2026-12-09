@@ -122,8 +122,12 @@ function compressImage(file, maxWidth = 1000, quality = 0.65) {
   });
 }
 
+const PRIVATE_MILEAGE_CATEGORY = 'PKW (Kilometergeld)';
+const expenseCategoryLabel = category =>
+  category === PRIVATE_MILEAGE_CATEGORY ? 'Kilometergeld (Privat-PKW)' : category;
+
 const EXPENSE_CATEGORIES = [
-  'Bahn/ÖPNV', 'PKW (Kilometergeld)', 'Tanken/Kraftstoff', 'Taxi/Mietwagen', 'Übernachtung', 'Parken', 'Bewirtung (Geschäftsessen)', 'Sonstiges'
+  'Bahn/ÖPNV', PRIVATE_MILEAGE_CATEGORY, 'Tanken/Kraftstoff', 'Taxi/Mietwagen', 'Übernachtung', 'Parken', 'Bewirtung (Geschäftsessen)', 'Sonstiges'
 ];
 
 const PAID_BY_OPTIONS = [
@@ -619,7 +623,7 @@ function PayrollPanel({ trips, onUpdateMany, showToast, onSelect }) {
               >
                 <span style={styles.payrollMissingText}>
                   <strong>{trip.employee} · {trip.destination}</strong>
-                  <small>{expense.category} · {fmtDate(expense.date)}{expense.description ? ` · ${expense.description}` : ''}</small>
+                  <small>{expenseCategoryLabel(expense.category)} · {fmtDate(expense.date)}{expense.description ? ` · ${expense.description}` : ''}</small>
                 </span>
                 <ChevronRight size={15} />
               </button>
@@ -1125,7 +1129,7 @@ function TripDetail({ trip, isAdmin, isOwner, reviewer, onBack, onUpdate, onDele
           {(trip.expenses || []).map(e => (
             <div key={e.id} style={styles.expenseCard}>
               <div>
-                <div style={styles.expenseCategory}>{e.category}</div>
+                <div style={styles.expenseCategory}>{expenseCategoryLabel(e.category)}</div>
                 <div style={styles.expenseDesc}>{e.description || '—'}</div>
                 {e.occasion && <div style={styles.expenseDesc}>Anlass: {e.occasion}</div>}
                 {e.attendees && <div style={styles.expenseDesc}>Teilnehmer: {e.attendees}</div>}
@@ -1134,7 +1138,7 @@ function TripDetail({ trip, isAdmin, isOwner, reviewer, onBack, onUpdate, onDele
                     style={styles.paidBySelect}
                     value={e.paidBy || ''}
                     onChange={event => updateExpensePaidBy(e.id, event.target.value)}
-                    aria-label={`Zahlungsart für ${e.category}`}
+                    aria-label={`Zahlungsart für ${expenseCategoryLabel(e.category)}`}
                   >
                     <option value="" disabled>Zahlungsart prüfen</option>
                     {PAID_BY_OPTIONS.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
@@ -1544,7 +1548,7 @@ function AddExpenseModal({ onClose, onAdd }) {
     }
   };
 
-  const isKm = category === 'PKW (Kilometergeld)';
+  const isKm = category === PRIVATE_MILEAGE_CATEGORY;
   const isBewirtung = category === 'Bewirtung (Geschäftsessen)';
   const isHotel = category === 'Übernachtung';
   const [attendees, setAttendees] = useState('');
@@ -1598,7 +1602,7 @@ function AddExpenseModal({ onClose, onAdd }) {
         </div>
         <Field label="Kategorie">
           <select style={styles.input} value={category} onChange={e => setCategory(e.target.value)}>
-            {EXPENSE_CATEGORIES.map(c => <option key={c} value={c}>{c}</option>)}
+            {EXPENSE_CATEGORIES.map(c => <option key={c} value={c}>{expenseCategoryLabel(c)}</option>)}
           </select>
         </Field>
         <Field label="Beschreibung">
@@ -1789,7 +1793,7 @@ function exportTripCSV(trip) {
   lines.push(['Datum', 'Kategorie', 'Beschreibung', 'Anlass', 'Teilnehmer', 'Bezahlt durch', 'Betrag']);
   (trip.expenses || []).forEach(e => {
     const dateStr = e.checkoutDate ? `${fmtDate(e.date)} - ${fmtDate(e.checkoutDate)} (${e.nights} Nächte)` : fmtDate(e.date);
-    lines.push([dateStr, e.category, e.description || '', e.occasion || '', e.attendees || '', paidByLabel(e.paidBy), e.amount.toFixed(2)]);
+    lines.push([dateStr, expenseCategoryLabel(e.category), e.description || '', e.occasion || '', e.attendees || '', paidByLabel(e.paidBy), e.amount.toFixed(2)]);
   });
   lines.push([]);
   lines.push(['Gesamtsumme', '', '', '', tripTotal(trip).toFixed(2)]);
